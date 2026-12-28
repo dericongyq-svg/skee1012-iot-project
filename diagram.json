@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "author": "SKEE 1012 Team",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_rain",
+      "top": -120,
+      "left": -240,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-photoresistor-sensor",
+      "id": "ldr_light",
+      "top": 10,
+      "left": -260,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht_env",
+      "top": 130,
+      "left": -240,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-lcd1602",
+      "id": "lcd",
+      "top": -150,
+      "left": 220,
+      "attrs": {
+        "pins": "i2c"
+      }
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "servo_cover",
+      "top": 40,
+      "left": 260,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_green",
+      "top": 220,
+      "left": 210,
+      "attrs": {
+        "color": "green",
+        "label": "OPEN"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_green",
+      "top": 295,
+      "left": 200,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_red",
+      "top": 220,
+      "left": 290,
+      "attrs": {
+        "color": "red",
+        "label": "CLOSED"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_red",
+      "top": 295,
+      "left": 280,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_yellow",
+      "top": 220,
+      "left": 370,
+      "attrs": {
+        "color": "yellow",
+        "label": "MANUAL"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_yellow",
+      "top": 295,
+      "left": 360,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_mode",
+      "top": 280,
+      "left": -240,
+      "attrs": {
+        "color": "blue",
+        "label": "MODE"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_act",
+      "top": 280,
+      "left": -120,
+      "attrs": {
+        "color": "green",
+        "label": "ACT"
+      }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer",
+      "top": 270,
+      "left": 20,
+      "attrs": {
+        "volume": "0.5"
+      }
+    }
+  ],
+  "connections": [
+    [ "pot_rain:VCC", "esp:3V3", "orange", [ "v0" ] ],
+    [ "pot_rain:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "pot_rain:SIG", "esp:34", "cyan", [ "v0" ] ],
+
+    [ "ldr_light:VCC", "esp:3V3", "orange", [ "h0" ] ],
+    [ "ldr_light:GND", "esp:GND.1", "black", [ "h0" ] ],
+    [ "ldr_light:AO", "esp:35", "gold", [ "h0" ] ],
+
+    [ "dht_env:VCC", "esp:3V3", "orange", [ "v0" ] ],
+    [ "dht_env:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "dht_env:SDA", "esp:4", "purple", [ "v0" ] ],
+
+    [ "servo_cover:V+", "esp:5V", "red", [ "h0" ] ],
+    [ "servo_cover:GND", "esp:GND.2", "black", [ "h0" ] ],
+    [ "servo_cover:PWM", "esp:18", "green", [ "h0" ] ],
+
+    [ "lcd:VCC", "esp:5V", "red", [ "h0" ] ],
+    [ "lcd:GND", "esp:GND.2", "black", [ "h0" ] ],
+    [ "lcd:SDA", "esp:21", "blue", [ "h0" ] ],
+    [ "lcd:SCL", "esp:22", "violet", [ "h0" ] ],
+
+    [ "btn_mode:1.l", "esp:25", "blue", [ "h0" ] ],
+    [ "btn_mode:2.l", "esp:GND.3", "black", [ "h0" ] ],
+
+    [ "btn_act:1.l", "esp:26", "green", [ "h0" ] ],
+    [ "btn_act:2.l", "esp:GND.3", "black", [ "h0" ] ],
+
+    [ "esp:16", "r_green:1", "green", [ "h0" ] ],
+    [ "r_green:2", "led_green:A", "green", [ "h0" ] ],
+    [ "led_green:C", "esp:GND.3", "black", [ "v0" ] ],
+
+    [ "esp:17", "r_red:1", "magenta", [ "h0" ] ],
+    [ "r_red:2", "led_red:A", "magenta", [ "h0" ] ],
+    [ "led_red:C", "esp:GND.3", "black", [ "v0" ] ],
+
+    [ "esp:19", "r_yellow:1", "yellow", [ "h0" ] ],
+    [ "r_yellow:2", "led_yellow:A", "yellow", [ "h0" ] ],
+    [ "led_yellow:C", "esp:GND.3", "black", [ "v0" ] ],
+
+    [ "buzzer:2", "esp:27", "violet", [ "v0" ] ],
+    [ "buzzer:1", "esp:GND.3", "black", [ "v0" ] ]
+  ],
+  "serialMonitor": {
+    "display": "always"
+  },
+  "dependencies": {}
+}
