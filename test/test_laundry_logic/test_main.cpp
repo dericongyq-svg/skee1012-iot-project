@@ -489,6 +489,73 @@ void test_lcd_rows_never_exceed_16_chars() {
     EXPECT_EQ_INT(16, static_cast<int>(std::strlen(out.lcdRow1)));
 }
 
+void test_millis_wraparound_hint_and_reopen() {
+    LaundryController ctrl;
+    SensorInput dry = makeDryInput();
+    SensorInput wet = dry;
+    wet.rainPct = 45;
+
+    // Close across wraparound
+    const uint32_t t0 = 0xFFFFFE00u;
+    ctrl.update(wet, t0);
+    EXPECT_TRUE(ctrl.cover() == CoverState::OPEN);
+    ControllerOutput out = ctrl.update(wet, static_cast<uint32_t>(t0 + 500u));
+    EXPECT_TRUE(out.cover == CoverState::CLOSED);
+    EXPECT_TRUE(out.buzzer == BuzzerEvent::AUTO_CLOSE_ALERT);
+
+    // ACT hint across wraparound
+    const uint32_t h0 = 0xFFFFFF00u;
+    ctrl.onActButton(h0);
+    out = ctrl.update(wet, static_cast<uint32_t>(h0 + 1000u));
+    EXPECT_STREQ("AUTO: Press MODE", out.lcdRow0);
+    out = ctrl.update(wet, static_cast<uint32_t>(h0 + 1500u));
+    EXPECT_STREQ("AUTO CLOS R: 45%", out.lcdRow0);
+}
+
+void test_act_spam_extends_hint_and_deadband_resets_close_timer() {
+    LaundryController ctrl;
+    SensorInput dry = makeDryInput();
+    SensorInput wet = dry;
+    wet.rainPct = 35;
+    SensorInput deadband = dry;
+    deadband.rainPct = 25;
+
+    // Spamming ACT in AUTO extends 1500 ms hint cleanly without closing
+    ctrl.onActButton(1000);
+    ControllerOutput out = ctrl.update(dry, 2000);
+    EXPECT_STREQ("AUTO: Press MODE", out.lcdRow0);
+    ctrl.onActButton(2000);
+    out = ctrl.update(dry, 3000);
+    EXPECT_STREQ("AUTO: Press MODE", out.lcdRow0);
+    out = ctrl.update(dry, 3500);
+    EXPECT_STREQ("AUTO OPEN R:  0%", out.lcdRow0);
+
+    // Dip into deadband (25%) resets 500 ms close debounce timer
+    ctrl.update(wet, 4000);
+    ctrl.update(wet, 4400);
+    ctrl.update(deadband, 4450);
+    ctrl.update(wet, 4500);
+    out = ctrl.update(wet, 4900);
+    EXPECT_TRUE(out.cover == CoverState::OPEN);
+    out = ctrl.update(wet, 5000);
+    EXPECT_TRUE(out.cover == CoverState::CLOSED);
+}
+
+void test_manual_rain_warn_immediate_at_t0_boot() {
+    LaundryController ctrl;
+    SensorInput wet = makeDryInput();
+    wet.rainPct = 50;
+
+    ctrl.onModeButton(0);
+    ControllerOutput out = ctrl.update(wet, 0);
+    EXPECT_TRUE(out.cover == CoverState::OPEN);
+    EXPECT_TRUE(out.buzzer == BuzzerEvent::MANUAL_RAIN_WARN);
+    out = ctrl.update(wet, 4999);
+    EXPECT_TRUE(out.buzzer == BuzzerEvent::NONE);
+    out = ctrl.update(wet, 5000);
+    EXPECT_TRUE(out.buzzer == BuzzerEvent::MANUAL_RAIN_WARN);
+}
+
 void runTest(const char* name, void (*fn)()) {
     ++g_totalTests;
     g_currentTestFailed = false;
@@ -515,6 +582,9 @@ int main() {
     runTest("test_act_button_in_auto_shows_hint", test_act_button_in_auto_shows_hint);
     runTest("test_manual_open_rain_warning", test_manual_open_rain_warning);
     runTest("test_lcd_rows_never_exceed_16_chars", test_lcd_rows_never_exceed_16_chars);
+    runTest("test_millis_wraparound_hint_and_reopen", test_millis_wraparound_hint_and_reopen);
+    runTest("test_act_spam_extends_hint_and_deadband_resets_close_timer", test_act_spam_extends_hint_and_deadband_resets_close_timer);
+    runTest("test_manual_rain_warn_immediate_at_t0_boot", test_manual_rain_warn_immediate_at_t0_boot);
 
     std::printf("\nSummary: %d/%d tests passed.\n", g_totalTests - g_failedTests, g_totalTests);
     return (g_failedTests == 0) ? 0 : 1;

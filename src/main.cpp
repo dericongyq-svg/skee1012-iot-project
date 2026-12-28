@@ -1,0 +1,443 @@
+// src/main.cpp
+// ESP32 Smart Rain-Sensing Laundry Cover — Hardware Firmware (UTM SKEE 1012)
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <ESP32Servo.h>
+#include <DHT.h>
+#include <LiquidCrystal_I2C.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "laundry_logic.h"
+
+// ============================================================================
+// Pinout Contract (matches diagram.json)
+// ============================================================================
+constexpr uint8_t PIN_RAIN_POT   = 34; // ADC1 input (rain sensor potentiometer)
+constexpr uint8_t PIN_LDR_AO     = 35; // ADC1 input (LDR analog output)
+constexpr uint8_t PIN_DHT22      = 4;  // DHT22 temperature & humidity sensor
+constexpr uint8_t PIN_SERVO      = 18; // SG90/MG996R cover servo (0° OPEN, 90° CLOSED)
+constexpr uint8_t PIN_I2C_SDA    = 21; // I2C LCD SDA
+constexpr uint8_t PIN_I2C_SCL    = 22; // I2C LCD SCL
+constexpr uint8_t PIN_BTN_MODE   = 25; // AUTO/MANUAL toggle button (INPUT_PULLUP, active LOW)
+constexpr uint8_t PIN_BTN_ACT    = 26; // Manual OPEN/CLOSE button (INPUT_PULLUP, active LOW)
+constexpr uint8_t PIN_LED_GREEN  = 16; // Cover OPEN / dry indicator
+constexpr uint8_t PIN_LED_RED    = 17; // Cover CLOSED / rain/alert indicator
+constexpr uint8_t PIN_LED_YELLOW = 19; // MANUAL mode indicator
+constexpr uint8_t PIN_BUZZER     = 27; // Piezo buzzer (LEDC channel 4 / Timer 2)
+
+// ============================================================================
+// Hardware & Timing Constants
+// ============================================================================
+constexpr uint32_t SERIAL_BAUD         = 115200UL;
+constexpr uint8_t  LCD_I2C_ADDR        = 0x27;
+constexpr uint8_t  LCD_COLS            = 16;
+constexpr uint8_t  LCD_ROWS            = 2;
+
+constexpr int      SERVO_FREQ_HZ       = 50;
+constexpr int      SERVO_MIN_US        = 500;
+constexpr int      SERVO_MAX_US        = 2400;
+
+constexpr uint8_t  BUZZER_LEDC_CHANNEL = 4;    // LEDC Timer 2 (isolated from ESP32Servo Timer 0)
+constexpr uint8_t  BUZZER_LEDC_RES_BIT = 8;
+constexpr uint32_t BUZZER_BASE_FREQ_HZ = 2000;
+constexpr uint32_t BEEP_AUTO_FREQ_HZ   = 2200;
+constexpr uint32_t BEEP_WARN_FREQ_HZ   = 1800;
+constexpr uint32_t BEEP_ON_MS          = 120UL;
+constexpr uint32_t BEEP_GAP_MS         = 80UL;
+
+constexpr uint8_t  ADC_SAMPLES         = 4;
+constexpr uint32_t DEBOUNCE_MS         = 50UL;
+constexpr uint32_t DHT_POLL_MS         = 2000UL;
+constexpr uint32_t LCD_REFRESH_MS      = 250UL;
+constexpr uint32_t TELEMETRY_MS        = 1000UL;
+
+// ============================================================================
+// Non-Blocking Pushbutton Debouncer (INPUT_PULLUP, active LOW)
+// ============================================================================
+struct DebouncedButton {
+  uint8_t  pin            = 0;
+  bool     stableHigh     = true;
+  bool     lastRawHigh    = true;
+  uint32_t lastChangeMs   = 0;
+
+  void begin(uint8_t gpioPin) {
+    pin = gpioPin;
+    pinMode(pin, INPUT_PULLUP);
+    const bool initialHigh = (digitalRead(pin) == HIGH);
+    stableHigh   = initialHigh;
+    lastRawHigh  = initialHigh;
+    lastChangeMs = millis();
+  }
+
+  // Returns true once per confirmed HIGH -> LOW press edge.
+  bool pollPressed(uint32_t nowMs) {
+    const bool rawHigh = (digitalRead(pin) == HIGH);
+    if (rawHigh != lastRawHigh) {
+      lastRawHigh  = rawHigh;
+      lastChangeMs = nowMs;
+    }
+
+    if (static_cast<uint32_t>(nowMs - lastChangeMs) >= DEBOUNCE_MS) {
+      if (rawHigh != stableHigh) {
+        const bool prevHigh = stableHigh;
+        stableHigh = rawHigh;
+        if (prevHigh && !stableHigh) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+};
+
+// ============================================================================
+// Non-Blocking Buzzer State Machine (LEDC Channel 4 / Timer 2)
+// ============================================================================
+class NonBlockingBuzzer {
+public:
+  void begin(uint8_t pin, uint8_t channel) {
+    pin_     = pin;
+    channel_ = channel;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+    ledcAttachChannel(pin_, BUZZER_BASE_FREQ_HZ, BUZZER_LEDC_RES_BIT, channel_);
+#else
+    ledcSetup(channel_, BUZZER_BASE_FREQ_HZ, BUZZER_LEDC_RES_BIT);
+    ledcAttachPin(pin_, channel_);
+#endif
+    writeTone(0);
+    state_ = State::IDLE;
+  }
+
+  void trigger(BuzzerEvent event, uint32_t nowMs) {
+    if (event == BuzzerEvent::AUTO_CLOSE_ALERT) {
+      freqHz_      = BEEP_AUTO_FREQ_HZ;
+      twoBeeps_    = true;
+      state_       = State::BEEP1_ON;
+      stepStartMs_ = nowMs;
+      writeTone(freqHz_);
+    } else if (event == BuzzerEvent::MANUAL_RAIN_WARN) {
+      freqHz_      = BEEP_WARN_FREQ_HZ;
+      twoBeeps_    = false;
+      state_       = State::BEEP1_ON;
+      stepStartMs_ = nowMs;
+      writeTone(freqHz_);
+    }
+  }
+
+  void update(uint32_t nowMs) {
+    switch (state_) {
+      case State::IDLE:
+        break;
+
+      case State::BEEP1_ON:
+        if (static_cast<uint32_t>(nowMs - stepStartMs_) >= BEEP_ON_MS) {
+          writeTone(0);
+          if (twoBeeps_) {
+            state_       = State::GAP_OFF;
+            stepStartMs_ = nowMs;
+          } else {
+            state_ = State::IDLE;
+          }
+        }
+        break;
+
+      case State::GAP_OFF:
+        if (static_cast<uint32_t>(nowMs - stepStartMs_) >= BEEP_GAP_MS) {
+          writeTone(freqHz_);
+          state_       = State::BEEP2_ON;
+          stepStartMs_ = nowMs;
+        }
+        break;
+
+      case State::BEEP2_ON:
+        if (static_cast<uint32_t>(nowMs - stepStartMs_) >= BEEP_ON_MS) {
+          writeTone(0);
+          state_ = State::IDLE;
+        }
+        break;
+    }
+  }
+
+private:
+  enum class State { IDLE, BEEP1_ON, GAP_OFF, BEEP2_ON };
+
+  void writeTone(uint32_t freqHz) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+    ledcWriteTone(pin_, freqHz);
+#else
+    ledcWriteTone(channel_, static_cast<double>(freqHz));
+#endif
+  }
+
+  uint8_t  pin_         = PIN_BUZZER;
+  uint8_t  channel_     = BUZZER_LEDC_CHANNEL;
+  State    state_       = State::IDLE;
+  uint32_t freqHz_      = 0;
+  bool     twoBeeps_    = false;
+  uint32_t stepStartMs_ = 0;
+};
+
+// ============================================================================
+// Global Hardware & Controller Instances
+// ============================================================================
+static Servo             coverServo;
+static DHT               dht(PIN_DHT22, DHT22);
+static LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLS, LCD_ROWS);
+static DebouncedButton   btnMode;
+static DebouncedButton   btnAct;
+static NonBlockingBuzzer buzzer;
+static LaundryController controller;
+
+static SensorInput sensorInput = {0, 100, 25.0f, 50.0f, false};
+
+static uint32_t lastDhtMs       = 0;
+static uint32_t lastLcdMs       = 0;
+static uint32_t lastTelemetryMs = 0;
+
+static int  lastServoAngle     = -1;
+static char prevLcdRow0[17]    = "";
+static char prevLcdRow1[17]    = "";
+
+static bool          hasTelemetry = false;
+static ControlMode   lastMode     = ControlMode::AUTO;
+static CoverState    lastCover    = CoverState::OPEN;
+static WeatherReason lastReason   = WeatherReason::DRY;
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+static int readSmoothedAdc(uint8_t pin) {
+  int sum = 0;
+  for (uint8_t i = 0; i < ADC_SAMPLES; ++i) {
+    sum += analogRead(pin);
+  }
+  return sum / ADC_SAMPLES;
+}
+
+static void pollDht22(SensorInput& input) {
+  const float humidity = dht.readHumidity();
+  const float tempC    = dht.readTemperature();
+
+  if (!std::isnan(tempC) && !std::isnan(humidity)) {
+    input.tempC    = tempC;
+    input.humidity = humidity;
+    input.dhtValid = true;
+  } else {
+    input.dhtValid = false;
+  }
+}
+
+static const char* modeToStr(ControlMode mode) {
+  return (mode == ControlMode::AUTO) ? "AUTO" : "MANUAL";
+}
+
+static const char* coverToStr(CoverState cover) {
+  return (cover == CoverState::OPEN) ? "OPEN" : "CLOSED";
+}
+
+static const char* reasonToStr(WeatherReason reason) {
+  switch (reason) {
+    case WeatherReason::DRY:     return "DRY";
+    case WeatherReason::RAIN:    return "RAIN";
+    case WeatherReason::HUMID:   return "HUMID";
+    case WeatherReason::DARK:    return "DARK";
+    case WeatherReason::DHT_ERR: return "DHT_ERR";
+  }
+  return "UNKNOWN";
+}
+
+static void updateLcdIfNeeded(const ControllerOutput& out, uint32_t nowMs, bool forceImmediate) {
+  char row0[17];
+  char row1[17];
+  std::snprintf(row0, sizeof(row0), "%-16.16s", out.lcdRow0);
+  std::snprintf(row1, sizeof(row1), "%-16.16s", out.lcdRow1);
+
+  const bool row0Changed = (std::strcmp(row0, prevLcdRow0) != 0);
+  const bool row1Changed = (std::strcmp(row1, prevLcdRow1) != 0);
+  const bool timerDue    = (static_cast<uint32_t>(nowMs - lastLcdMs) >= LCD_REFRESH_MS);
+
+  if (!row0Changed && !row1Changed) {
+    return;
+  }
+  if (!forceImmediate && !timerDue) {
+    return;
+  }
+
+  if (row0Changed) {
+    lcd.setCursor(0, 0);
+    lcd.print(row0);
+    std::strncpy(prevLcdRow0, row0, sizeof(prevLcdRow0) - 1);
+    prevLcdRow0[16] = '\0';
+  }
+
+  if (row1Changed) {
+    lcd.setCursor(0, 1);
+    lcd.print(row1);
+    std::strncpy(prevLcdRow1, row1, sizeof(prevLcdRow1) - 1);
+    prevLcdRow1[16] = '\0';
+  }
+
+  lastLcdMs = nowMs;
+}
+
+static void printTelemetryIfNeeded(const SensorInput& in,
+                                   const ControllerOutput& out,
+                                   uint32_t nowMs) {
+  const bool stateChanged =
+      !hasTelemetry ||
+      (out.mode != lastMode) ||
+      (out.cover != lastCover) ||
+      (out.reason != lastReason);
+  const bool timerDue = (static_cast<uint32_t>(nowMs - lastTelemetryMs) >= TELEMETRY_MS);
+
+  if (!stateChanged && !timerDue) {
+    return;
+  }
+
+  const float timeSec = static_cast<float>(nowMs) / 1000.0f;
+  if (in.dhtValid) {
+    Serial.printf("[t=%.1fs] MODE=%s COVER=%s(%ddeg) RAIN=%d%% LIGHT=%d%% T=%.1fC H=%.1f%% REASON=%s\n",
+                  timeSec,
+                  modeToStr(out.mode),
+                  coverToStr(out.cover),
+                  out.servoAngle,
+                  in.rainPct,
+                  in.lightPct,
+                  in.tempC,
+                  in.humidity,
+                  reasonToStr(out.reason));
+  } else {
+    Serial.printf("[t=%.1fs] MODE=%s COVER=%s(%ddeg) RAIN=%d%% LIGHT=%d%% T=ERR H=ERR REASON=%s\n",
+                  timeSec,
+                  modeToStr(out.mode),
+                  coverToStr(out.cover),
+                  out.servoAngle,
+                  in.rainPct,
+                  in.lightPct,
+                  reasonToStr(out.reason));
+  }
+
+  hasTelemetry    = true;
+  lastMode        = out.mode;
+  lastCover       = out.cover;
+  lastReason      = out.reason;
+  lastTelemetryMs = nowMs;
+}
+
+// ============================================================================
+// Arduino Setup & Loop
+// ============================================================================
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  Serial.println();
+  Serial.println("============================================================");
+  Serial.println("  ESP32 Smart Rain-Sensing Laundry Cover (UTM SKEE 1012)");
+  Serial.println("  Mode: Non-Blocking FSM | Servo: LEDC T0 | Buzzer: LEDC Ch4");
+  Serial.println("============================================================");
+
+  // ADC configuration (12-bit, 0..3.3V full-scale attenuation)
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  pinMode(PIN_RAIN_POT, INPUT);
+  pinMode(PIN_LDR_AO, INPUT);
+
+  // Indicator LEDs
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_RED, OUTPUT);
+  pinMode(PIN_LED_YELLOW, OUTPUT);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  digitalWrite(PIN_LED_RED, LOW);
+  digitalWrite(PIN_LED_YELLOW, LOW);
+
+  // Debounced pushbuttons
+  btnMode.begin(PIN_BTN_MODE);
+  btnAct.begin(PIN_BTN_ACT);
+
+  // Servo on LEDC Timer 0 ONLY
+  ESP32PWM::allocateTimer(0);
+  coverServo.setPeriodHertz(SERVO_FREQ_HZ);
+  coverServo.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
+
+  // Buzzer on LEDC Channel 4 (Timer 2 — conflict-free with ESP32Servo Timer 0)
+  buzzer.begin(PIN_BUZZER, BUZZER_LEDC_CHANNEL);
+
+  // I2C 16x2 LCD
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  // DHT22 initial read
+  dht.begin();
+  const uint32_t nowMs = millis();
+  pollDht22(sensorInput);
+  lastDhtMs = nowMs;
+
+  // Initial analog readings & controller sync
+  sensorInput.rainPct  = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  sensorInput.lightPct = mapLdrAdcToLightPct(readSmoothedAdc(PIN_LDR_AO));
+
+  const ControllerOutput out = controller.update(sensorInput, nowMs);
+  coverServo.write(out.servoAngle);
+  lastServoAngle = out.servoAngle;
+
+  digitalWrite(PIN_LED_GREEN,  out.greenLed  ? HIGH : LOW);
+  digitalWrite(PIN_LED_RED,    out.redLed    ? HIGH : LOW);
+  digitalWrite(PIN_LED_YELLOW, out.yellowLed ? HIGH : LOW);
+
+  updateLcdIfNeeded(out, nowMs, true);
+  printTelemetryIfNeeded(sensorInput, out, nowMs);
+}
+
+void loop() {
+  const uint32_t nowMs = millis();
+
+  // 1. Poll debounced pushbuttons (poll both first; prioritize MODE on simultaneous press)
+  const bool modePressed = btnMode.pollPressed(nowMs);
+  const bool actPressed  = btnAct.pollPressed(nowMs);
+  if (modePressed) {
+    controller.onModeButton(nowMs);
+  } else if (actPressed) {
+    controller.onActButton(nowMs);
+  }
+
+  // 2. Poll DHT22 every 2000 ms (non-blocking)
+  if (static_cast<uint32_t>(nowMs - lastDhtMs) >= DHT_POLL_MS) {
+    lastDhtMs = nowMs;
+    pollDht22(sensorInput);
+  }
+
+  // 3. Read smoothed 4-sample ADC inputs
+  sensorInput.rainPct  = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  sensorInput.lightPct = mapLdrAdcToLightPct(readSmoothedAdc(PIN_LDR_AO));
+
+  // 4. Advance pure laundry controller FSM
+  const ControllerOutput out = controller.update(sensorInput, nowMs);
+
+  // 5. Update servo only when target angle changes
+  if (out.servoAngle != lastServoAngle) {
+    coverServo.write(out.servoAngle);
+    lastServoAngle = out.servoAngle;
+  }
+
+  // 6. Update status LEDs
+  digitalWrite(PIN_LED_GREEN,  out.greenLed  ? HIGH : LOW);
+  digitalWrite(PIN_LED_RED,    out.redLed    ? HIGH : LOW);
+  digitalWrite(PIN_LED_YELLOW, out.yellowLed ? HIGH : LOW);
+
+  // 7. Trigger and advance non-blocking buzzer state machine
+  if (out.buzzer != BuzzerEvent::NONE) {
+    buzzer.trigger(out.buzzer, nowMs);
+  }
+  buzzer.update(nowMs);
+
+  // 8. Flicker-free, rate-limited LCD update (immediate on button/mode/cover change, 250ms throttle for ADC jitter)
+  const bool forceLcd = modePressed || actPressed || (out.mode != lastMode) || (out.cover != lastCover);
+  updateLcdIfNeeded(out, nowMs, forceLcd);
+
+  // 9. Serial telemetry (every 1000 ms or immediately on mode/cover/reason change)
+  printTelemetryIfNeeded(sensorInput, out, nowMs);
+}
