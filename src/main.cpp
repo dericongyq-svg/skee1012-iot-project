@@ -2,6 +2,7 @@
 // ESP32 Smart Rain-Sensing Laundry Cover — Hardware Firmware (UTM SKEE 1012)
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <Wire.h>
 #include <ESP32Servo.h>
 #include <DHT.h>
@@ -54,14 +55,21 @@ constexpr uint32_t DHT_POLL_MS         = 2000UL;
 constexpr uint32_t LCD_REFRESH_MS      = 250UL;
 constexpr uint32_t TELEMETRY_MS        = 1000UL;
 
+constexpr uint8_t  DHT_MAX_FAILS       = 3;
+constexpr uint32_t SERVO_SETTLE_MS     = 800UL;
+constexpr char     WIFI_SSID[]         = "Wokwi-GUEST";
+constexpr char     WIFI_PASS[]         = "";
+constexpr uint8_t  WIFI_CHANNEL        = 6;
+constexpr uint32_t WIFI_RETRY_MS       = 10000UL;
+
 // ============================================================================
 // Non-Blocking Pushbutton Debouncer (INPUT_PULLUP, active LOW)
 // ============================================================================
 struct DebouncedButton {
-  uint8_t  pin            = 0;
-  bool     stableHigh     = true;
-  bool     lastRawHigh    = true;
-  uint32_t lastChangeMs   = 0;
+  uint8_t  pin          = 0;
+  bool     stableHigh   = true;
+  bool     lastRawHigh  = true;
+  uint32_t lastChangeMs = 0;
 
   void begin(uint8_t gpioPin) {
     pin = gpioPin;
@@ -197,9 +205,15 @@ static uint32_t lastDhtMs       = 0;
 static uint32_t lastLcdMs       = 0;
 static uint32_t lastTelemetryMs = 0;
 
-static int  lastServoAngle     = -1;
-static char prevLcdRow0[17]    = "";
-static char prevLcdRow1[17]    = "";
+static int      lastServoAngle   = -1;
+static uint8_t  dhtFailCount     = 0;
+static bool     servoAttached    = false;
+static uint32_t servoMoveMs      = 0;
+static uint32_t lastWifiTryMs    = 0;
+static bool     wifiWasConnected = false;
+
+static char prevLcdRow0[17] = "";
+static char prevLcdRow1[17] = "";
 
 static bool          hasTelemetry = false;
 static ControlMode   lastMode     = ControlMode::AUTO;
@@ -225,8 +239,14 @@ static void pollDht22(SensorInput& input) {
     input.tempC    = tempC;
     input.humidity = humidity;
     input.dhtValid = true;
+    dhtFailCount   = 0;
   } else {
-    input.dhtValid = false;
+    if (dhtFailCount < DHT_MAX_FAILS) {
+      ++dhtFailCount;
+    }
+    if (dhtFailCount >= DHT_MAX_FAILS) {
+      input.dhtValid = false;
+    }
   }
 }
 
@@ -247,6 +267,93 @@ static const char* reasonToStr(WeatherReason reason) {
     case WeatherReason::DHT_ERR: return "DHT_ERR";
   }
   return "UNKNOWN";
+}
+
+static void commandServo(int angleDeg, uint32_t nowMs) {
+  if (!servoAttached) {
+    coverServo.setPeriodHertz(SERVO_FREQ_HZ);
+    coverServo.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
+    servoAttached = coverServo.attached();
+  }
+  if (servoAttached) {
+    coverServo.write(angleDeg);
+    lastServoAngle = angleDeg;
+    servoMoveMs    = nowMs;
+  }
+}
+
+static void updateServoAutoDetach(uint32_t nowMs) {
+  if (servoAttached &&
+      static_cast<uint32_t>(nowMs - servoMoveMs) >= SERVO_SETTLE_MS) {
+    coverServo.detach();
+    pinMode(PIN_SERVO, OUTPUT);
+    digitalWrite(PIN_SERVO, LOW);
+    servoAttached = false;
+  }
+}
+
+static void publishIoTAlert(const SensorInput& in,
+                            const ControllerOutput& out,
+                            uint32_t nowMs) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  char tempBuf[12];
+  char humBuf[12];
+  if (in.dhtValid) {
+    std::snprintf(tempBuf, sizeof(tempBuf), "%.1f", in.tempC);
+    std::snprintf(humBuf, sizeof(humBuf), "%.1f", in.humidity);
+  } else {
+    std::strcpy(tempBuf, "null");
+    std::strcpy(humBuf, "null");
+  }
+  Serial.printf(
+      "{\"iot_alert\":true,\"t_ms\":%lu,\"mode\":\"%s\",\"cover\":\"%s\","
+      "\"rain\":%d,\"light\":%d,\"temp\":%s,\"hum\":%s,\"reason\":\"%s\"}\n",
+      static_cast<unsigned long>(nowMs),
+      modeToStr(out.mode),
+      coverToStr(out.cover),
+      in.rainPct,
+      in.lightPct,
+      tempBuf,
+      humBuf,
+      reasonToStr(out.reason));
+}
+
+// Returns true on the single tick where Wi-Fi transitions to WL_CONNECTED.
+static bool maintainWifiNonBlocking(const SensorInput& in,
+                                    const ControllerOutput& out,
+                                    uint32_t nowMs) {
+  const wl_status_t status = WiFi.status();
+  if (status == WL_CONNECTED) {
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      Serial.printf("[WiFi] Connected! SSID=%s IP=%s\n",
+                    WIFI_SSID,
+                    WiFi.localIP().toString().c_str());
+      publishIoTAlert(in, out, nowMs);
+      return true;
+    }
+    return false;
+  }
+
+  if (wifiWasConnected) {
+    wifiWasConnected = false;
+    Serial.println("[WiFi] Disconnected — auto-reconnecting...");
+    lastWifiTryMs = nowMs;
+    return false;
+  }
+
+  if (static_cast<uint32_t>(nowMs - lastWifiTryMs) >= WIFI_RETRY_MS) {
+    lastWifiTryMs = nowMs;
+    if (status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED) {
+      WiFi.disconnect(false);
+      WiFi.begin(WIFI_SSID, WIFI_PASS, WIFI_CHANNEL);
+    } else {
+      WiFi.reconnect();
+    }
+  }
+  return false;
 }
 
 static void updateLcdIfNeeded(const ControllerOutput& out, uint32_t nowMs, bool forceImmediate) {
@@ -285,7 +392,8 @@ static void updateLcdIfNeeded(const ControllerOutput& out, uint32_t nowMs, bool 
 
 static void printTelemetryIfNeeded(const SensorInput& in,
                                    const ControllerOutput& out,
-                                   uint32_t nowMs) {
+                                   uint32_t nowMs,
+                                   bool wifiJustConnected) {
   const bool stateChanged =
       !hasTelemetry ||
       (out.mode != lastMode) ||
@@ -318,6 +426,10 @@ static void printTelemetryIfNeeded(const SensorInput& in,
                   in.rainPct,
                   in.lightPct,
                   reasonToStr(out.reason));
+  }
+
+  if (stateChanged && !wifiJustConnected) {
+    publishIoTAlert(in, out, nowMs);
   }
 
   hasTelemetry    = true;
@@ -356,10 +468,16 @@ void setup() {
   btnMode.begin(PIN_BTN_MODE);
   btnAct.begin(PIN_BTN_ACT);
 
-  // Servo on LEDC Timer 0 ONLY
+  // Non-blocking Wi-Fi initialization (no NVS flash writes; auto-reconnect enabled)
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS, WIFI_CHANNEL);
+  lastWifiTryMs = millis();
+
+  // Servo on LEDC Timer 0 ONLY (auto-detaches after SERVO_SETTLE_MS to save power)
   ESP32PWM::allocateTimer(0);
   coverServo.setPeriodHertz(SERVO_FREQ_HZ);
-  coverServo.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
 
   // Buzzer on LEDC Channel 4 (Timer 2 — conflict-free with ESP32Servo Timer 0)
   buzzer.begin(PIN_BUZZER, BUZZER_LEDC_CHANNEL);
@@ -381,15 +499,14 @@ void setup() {
   sensorInput.lightPct = mapLdrAdcToLightPct(readSmoothedAdc(PIN_LDR_AO));
 
   const ControllerOutput out = controller.update(sensorInput, nowMs);
-  coverServo.write(out.servoAngle);
-  lastServoAngle = out.servoAngle;
+  commandServo(out.servoAngle, nowMs);
 
   digitalWrite(PIN_LED_GREEN,  out.greenLed  ? HIGH : LOW);
   digitalWrite(PIN_LED_RED,    out.redLed    ? HIGH : LOW);
   digitalWrite(PIN_LED_YELLOW, out.yellowLed ? HIGH : LOW);
 
   updateLcdIfNeeded(out, nowMs, true);
-  printTelemetryIfNeeded(sensorInput, out, nowMs);
+  printTelemetryIfNeeded(sensorInput, out, nowMs, false);
 }
 
 void loop() {
@@ -404,7 +521,7 @@ void loop() {
     controller.onActButton(nowMs);
   }
 
-  // 2. Poll DHT22 every 2000 ms (non-blocking)
+  // 2. Poll DHT22 every 2000 ms (non-blocking, tolerates up to 2 transient NaN reads)
   if (static_cast<uint32_t>(nowMs - lastDhtMs) >= DHT_POLL_MS) {
     lastDhtMs = nowMs;
     pollDht22(sensorInput);
@@ -417,11 +534,12 @@ void loop() {
   // 4. Advance pure laundry controller FSM
   const ControllerOutput out = controller.update(sensorInput, nowMs);
 
-  // 5. Update servo only when target angle changes
+  // 5. Update servo only when target angle changes, auto-detach after settle, maintain Wi-Fi
   if (out.servoAngle != lastServoAngle) {
-    coverServo.write(out.servoAngle);
-    lastServoAngle = out.servoAngle;
+    commandServo(out.servoAngle, nowMs);
   }
+  updateServoAutoDetach(nowMs);
+  const bool wifiJustConnected = maintainWifiNonBlocking(sensorInput, out, nowMs);
 
   // 6. Update status LEDs
   digitalWrite(PIN_LED_GREEN,  out.greenLed  ? HIGH : LOW);
@@ -439,5 +557,5 @@ void loop() {
   updateLcdIfNeeded(out, nowMs, forceLcd);
 
   // 9. Serial telemetry (every 1000 ms or immediately on mode/cover/reason change)
-  printTelemetryIfNeeded(sensorInput, out, nowMs);
+  printTelemetryIfNeeded(sensorInput, out, nowMs, wifiJustConnected);
 }
