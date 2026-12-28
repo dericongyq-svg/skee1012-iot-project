@@ -1,6 +1,9 @@
 # PlatformIO build & cache (keep local .pio/build/esp32dev/firmware.bin for Wokwi, do not commit)
 .pio/
 
+# Local secrets (Blynk auth token — never commit!)
+include/secrets.h
+
 # Agent scratch / SDD ledger
 .superpowers/
 

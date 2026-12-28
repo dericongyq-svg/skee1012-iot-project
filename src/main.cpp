@@ -1,8 +1,13 @@
 // src/main.cpp
 // ESP32 Smart Rain-Sensing Laundry Cover — Hardware Firmware (UTM SKEE 1012)
 
+// Blynk credentials MUST be included before BlynkSimpleEsp32.h
+#include "secrets.h"
+#define BLYNK_PRINT Serial
+
 #include <Arduino.h>
 #include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
 #include <Wire.h>
 #include <ESP32Servo.h>
 #include <DHT.h>
@@ -54,6 +59,8 @@ constexpr uint32_t DEBOUNCE_MS         = 50UL;
 constexpr uint32_t DHT_POLL_MS         = 2000UL;
 constexpr uint32_t LCD_REFRESH_MS      = 250UL;
 constexpr uint32_t TELEMETRY_MS        = 1000UL;
+constexpr uint32_t BLYNK_SYNC_MS       = 2000UL;
+constexpr uint32_t BLYNK_MIN_BURST_MS  = 350UL;
 
 constexpr uint8_t  DHT_MAX_FAILS       = 3;
 constexpr uint32_t SERVO_SETTLE_MS     = 800UL;
@@ -204,13 +211,16 @@ static SensorInput sensorInput = {0, 100, 25.0f, 50.0f, false};
 static uint32_t lastDhtMs       = 0;
 static uint32_t lastLcdMs       = 0;
 static uint32_t lastTelemetryMs = 0;
+static uint32_t lastBlynkSyncMs = 0;
 
-static int      lastServoAngle   = -1;
-static uint8_t  dhtFailCount     = 0;
-static bool     servoAttached    = false;
-static uint32_t servoMoveMs      = 0;
-static uint32_t lastWifiTryMs    = 0;
-static bool     wifiWasConnected = false;
+static int      lastServoAngle    = -1;
+static uint8_t  dhtFailCount      = 0;
+static bool     servoAttached     = false;
+static uint32_t servoMoveMs       = 0;
+static uint32_t lastWifiTryMs     = 0;
+static bool     wifiWasConnected  = false;
+static bool     blynkInputPending = false;
+static bool     blynkForceSync    = false;
 
 static char prevLcdRow0[17] = "";
 static char prevLcdRow1[17] = "";
@@ -219,6 +229,41 @@ static bool          hasTelemetry = false;
 static ControlMode   lastMode     = ControlMode::AUTO;
 static CoverState    lastCover    = CoverState::OPEN;
 static WeatherReason lastReason   = WeatherReason::DRY;
+
+// ============================================================================
+// Blynk Virtual Pin Handlers (Phone -> ESP32)
+// ============================================================================
+// V0: Mode Switch (0 = AUTO, 1 = MANUAL)
+BLYNK_WRITE(V0) {
+  const ControlMode requested = (param.asInt() != 0) ? ControlMode::MANUAL : ControlMode::AUTO;
+  if (requested != controller.mode()) {
+    controller.onModeButton(millis());
+    blynkInputPending = true;
+    blynkForceSync    = true;
+  }
+}
+
+// V1: Manual Cover Switch (0 = OPEN, 1 = CLOSED)
+BLYNK_WRITE(V1) {
+  const CoverState requested = (param.asInt() != 0) ? CoverState::CLOSED : CoverState::OPEN;
+  if (controller.mode() == ControlMode::MANUAL) {
+    if (requested != controller.cover()) {
+      controller.onActButton(millis());
+      blynkInputPending = true;
+      blynkForceSync    = true;
+    }
+  } else {
+    // In AUTO mode, show LCD hint and snap phone V1 switch back to real cover state
+    controller.onActButton(millis());
+    blynkInputPending = true;
+    blynkForceSync    = true;
+  }
+}
+
+BLYNK_CONNECTED() {
+  Serial.println("[Blynk] Connected to Blynk.Cloud!");
+  blynkForceSync = true;
+}
 
 // ============================================================================
 // Helper Functions
@@ -318,6 +363,43 @@ static void publishIoTAlert(const SensorInput& in,
       tempBuf,
       humBuf,
       reasonToStr(out.reason));
+}
+
+// Push live telemetry & switches to Blynk.Cloud (V0-V6), respecting rate limits.
+static void syncBlynkIfNeeded(const SensorInput& in,
+                              const ControllerOutput& out,
+                              uint32_t nowMs,
+                              bool stateChanged) {
+  if (!Blynk.connected()) {
+    return;
+  }
+
+  const uint32_t elapsed = static_cast<uint32_t>(nowMs - lastBlynkSyncMs);
+  const bool periodicDue = (elapsed >= BLYNK_SYNC_MS);
+  const bool eventDue    = (stateChanged || blynkForceSync) && (elapsed >= BLYNK_MIN_BURST_MS);
+
+  if (!periodicDue && !eventDue) {
+    return;
+  }
+
+  Blynk.virtualWrite(V0, (out.mode == ControlMode::MANUAL) ? 1 : 0);
+  Blynk.virtualWrite(V1, (out.cover == CoverState::CLOSED) ? 1 : 0);
+  Blynk.virtualWrite(V2, in.rainPct);
+  if (in.dhtValid) {
+    Blynk.virtualWrite(V3, in.tempC);
+    Blynk.virtualWrite(V4, in.humidity);
+  }
+  Blynk.virtualWrite(V5, in.lightPct);
+
+  char statusBuf[48];
+  std::snprintf(statusBuf, sizeof(statusBuf), "%s | %s | %s",
+                modeToStr(out.mode),
+                coverToStr(out.cover),
+                reasonToStr(out.reason));
+  Blynk.virtualWrite(V6, statusBuf);
+
+  blynkForceSync  = false;
+  lastBlynkSyncMs = nowMs;
 }
 
 // Returns true on the single tick where Wi-Fi transitions to WL_CONNECTED.
@@ -447,7 +529,7 @@ void setup() {
   Serial.println();
   Serial.println("============================================================");
   Serial.println("  ESP32 Smart Rain-Sensing Laundry Cover (UTM SKEE 1012)");
-  Serial.println("  Mode: Non-Blocking FSM | Servo: LEDC T0 | Buzzer: LEDC Ch4");
+  Serial.println("  Mode: Non-Blocking FSM + Blynk IoT | Servo T0 | Buzzer Ch4");
   Serial.println("============================================================");
 
   // ADC configuration (12-bit, 0..3.3V full-scale attenuation)
@@ -468,12 +550,13 @@ void setup() {
   btnMode.begin(PIN_BTN_MODE);
   btnAct.begin(PIN_BTN_ACT);
 
-  // Non-blocking Wi-Fi initialization (no NVS flash writes; auto-reconnect enabled)
+  // Non-blocking Wi-Fi + Blynk configuration (never blocks local controls)
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS, WIFI_CHANNEL);
   lastWifiTryMs = millis();
+  Blynk.config(BLYNK_AUTH_TOKEN);
 
   // Servo on LEDC Timer 0 ONLY (auto-detaches after SERVO_SETTLE_MS to save power)
   ESP32PWM::allocateTimer(0);
@@ -512,6 +595,11 @@ void setup() {
 void loop() {
   const uint32_t nowMs = millis();
 
+  // 0. Service Blynk IoT when Wi-Fi is connected (non-blocking)
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.run();
+  }
+
   // 1. Poll debounced pushbuttons (poll both first; prioritize MODE on simultaneous press)
   const bool modePressed = btnMode.pollPressed(nowMs);
   const bool actPressed  = btnAct.pollPressed(nowMs);
@@ -533,6 +621,11 @@ void loop() {
 
   // 4. Advance pure laundry controller FSM
   const ControllerOutput out = controller.update(sensorInput, nowMs);
+  const bool stateChanged =
+      !hasTelemetry ||
+      (out.mode != lastMode) ||
+      (out.cover != lastCover) ||
+      (out.reason != lastReason);
 
   // 5. Update servo only when target angle changes, auto-detach after settle, maintain Wi-Fi
   if (out.servoAngle != lastServoAngle) {
@@ -552,10 +645,15 @@ void loop() {
   }
   buzzer.update(nowMs);
 
-  // 8. Flicker-free, rate-limited LCD update (immediate on button/mode/cover change, 250ms throttle for ADC jitter)
-  const bool forceLcd = modePressed || actPressed || (out.mode != lastMode) || (out.cover != lastCover);
+  // 8. Flicker-free, rate-limited LCD update
+  const bool forceLcd = modePressed || actPressed || blynkInputPending ||
+                        (out.mode != lastMode) || (out.cover != lastCover);
+  blynkInputPending = false;
   updateLcdIfNeeded(out, nowMs, forceLcd);
 
-  // 9. Serial telemetry (every 1000 ms or immediately on mode/cover/reason change)
+  // 9. Sync live telemetry & switches to Blynk.Cloud (V0-V6)
+  syncBlynkIfNeeded(sensorInput, out, nowMs, stateChanged);
+
+  // 10. Serial telemetry (every 1000 ms or immediately on mode/cover/reason change)
   printTelemetryIfNeeded(sensorInput, out, nowMs, wifiJustConnected);
 }
