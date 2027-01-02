@@ -14,6 +14,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "laundry_logic.h"
@@ -55,6 +56,7 @@ constexpr uint32_t BEEP_ON_MS          = 120UL;
 constexpr uint32_t BEEP_GAP_MS         = 80UL;
 
 constexpr uint8_t  ADC_SAMPLES         = 4;
+constexpr int      POT_RAIN_DELTA_MIN  = 3;
 constexpr uint32_t DEBOUNCE_MS         = 50UL;
 constexpr uint32_t DHT_POLL_MS         = 2000UL;
 constexpr uint32_t LCD_REFRESH_MS      = 250UL;
@@ -222,6 +224,12 @@ static bool     wifiWasConnected  = false;
 static bool     blynkInputPending = false;
 static bool     blynkForceSync    = false;
 
+static int      remoteRainPct     = 0;
+static bool     remoteRainActive  = false;
+static int      lastPotRainPct    = 0;
+static bool     potRainDirty      = false;
+static bool     hasSentInitialV2  = false;
+
 static char prevLcdRow0[17] = "";
 static char prevLcdRow1[17] = "";
 
@@ -260,9 +268,19 @@ BLYNK_WRITE(V1) {
   }
 }
 
+// V2: Remote Rain % (0..100) from Godot / Blynk Cloud
+BLYNK_WRITE(V2) {
+  remoteRainPct     = laundry_detail::clampInt(param.asInt(), 0, 100);
+  remoteRainActive  = true;
+  blynkInputPending = true;
+  blynkForceSync    = true;
+}
+
 BLYNK_CONNECTED() {
   Serial.println("[Blynk] Connected to Blynk.Cloud!");
-  blynkForceSync = true;
+  Blynk.syncVirtual(V2);
+  blynkForceSync  = true;
+  lastBlynkSyncMs = millis();
 }
 
 // ============================================================================
@@ -384,7 +402,11 @@ static void syncBlynkIfNeeded(const SensorInput& in,
 
   Blynk.virtualWrite(V0, (out.mode == ControlMode::MANUAL) ? 1 : 0);
   Blynk.virtualWrite(V1, (out.cover == CoverState::CLOSED) ? 1 : 0);
-  Blynk.virtualWrite(V2, in.rainPct);
+  if (!remoteRainActive && (potRainDirty || !hasSentInitialV2)) {
+    Blynk.virtualWrite(V2, in.rainPct);
+    potRainDirty     = false;
+    hasSentInitialV2 = true;
+  }
   if (in.dhtValid) {
     Blynk.virtualWrite(V3, in.tempC);
     Blynk.virtualWrite(V4, in.humidity);
@@ -578,7 +600,8 @@ void setup() {
   lastDhtMs = nowMs;
 
   // Initial analog readings & controller sync
-  sensorInput.rainPct  = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  lastPotRainPct       = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  sensorInput.rainPct  = lastPotRainPct;
   sensorInput.lightPct = mapLdrAdcToLightPct(readSmoothedAdc(PIN_LDR_AO));
 
   const ControllerOutput out = controller.update(sensorInput, nowMs);
@@ -615,8 +638,15 @@ void loop() {
     pollDht22(sensorInput);
   }
 
-  // 3. Read smoothed 4-sample ADC inputs
-  sensorInput.rainPct  = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  // 3. Read smoothed 4-sample ADC inputs (local pot overrides remote V2 only when moved >= 3%)
+  const int potRainPct = mapRainAdcToPct(readSmoothedAdc(PIN_RAIN_POT));
+  if (std::abs(potRainPct - lastPotRainPct) >= POT_RAIN_DELTA_MIN) {
+    lastPotRainPct   = potRainPct;
+    remoteRainActive = false;
+    potRainDirty     = true;
+    blynkForceSync   = true;
+  }
+  sensorInput.rainPct  = remoteRainActive ? remoteRainPct : potRainPct;
   sensorInput.lightPct = mapLdrAdcToLightPct(readSmoothedAdc(PIN_LDR_AO));
 
   // 4. Advance pure laundry controller FSM
